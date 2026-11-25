@@ -14,6 +14,7 @@
  *   GET /api/volume?v=N sound of clips that have it, N % (0..100)
  */
 #include "liveshell.hpp"
+#include "liveshell_scene_options.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -42,6 +43,10 @@ extern const uint8_t liveshell_page_html[];
 extern const uint8_t liveshell_page_html_end[];
 extern const uint8_t liveshell_remote_html[];
 extern const uint8_t liveshell_remote_html_end[];
+#if LIVESHELL_NATIVE_WEB_PROBE
+extern const uint8_t liveshell_native_probe_html[];
+extern const uint8_t liveshell_native_probe_html_end[];
+#endif
 }
 
 __asm__(".section .rodata\n"
@@ -62,6 +67,17 @@ __asm__(".section .rodata\n"
         ".incbin \"" LIVESHELL_REMOTE_HTML "\"\n"
         "liveshell_remote_html_end:\n"
         ".previous\n");
+
+#if LIVESHELL_NATIVE_WEB_PROBE
+__asm__(".section .rodata\n"
+        ".global liveshell_native_probe_html\n"
+        ".global liveshell_native_probe_html_end\n"
+        ".align  16\n"
+        "liveshell_native_probe_html:\n"
+        ".incbin \"" LIVESHELL_NATIVE_PROBE_HTML "\"\n"
+        "liveshell_native_probe_html_end:\n"
+        ".previous\n");
+#endif
 
 namespace liveshell {
 namespace {
@@ -86,8 +102,15 @@ std::string json_str(const std::string& s) {
 
 std::string state_json() {
 	const State st = get_state();
+#ifdef LIVESHELL_GPU_FRAME_BRIDGE
+	constexpr const char* gpu_renderer = "true";
+#else
+	constexpr const char* gpu_renderer = "false";
+#endif
 	std::string j  = std::string("{\"enabled\":") + (st.enabled ? "true" : "false") + ",\"dim\":" + std::to_string(st.dim) + ",\"volume\":" + std::to_string(st.volume) +
 	                ",\"looks\":[" + std::to_string(st.looks[0]) + "," + std::to_string(st.looks[1]) + "," + std::to_string(st.looks[2]) + "," + std::to_string(st.looks[3]) + "]" + ",\"shuffle\":" + (st.shuffle ? "true" : "false") + ",\"mainvideo\":" + (st.main_video ? "true" : "false") + ",\"gamevideos\":" + (st.game_videos ? "true" : "false") + ",\"gamepause\":" + (st.game_pause ? "true" : "false") + ",\"menuhide\":" + (st.menu_hide ? "true" : "false") + ",\"storeonly\":" + (st.store_only ? "true" : "false") + ",\"parallax\":" + (st.parallax ? "true" : "false") + ",\"automatch\":" + (st.auto_match ? "true" : "false") + ",\"resume\":" + (st.resume ? "true" : "false") + ",\"launchfx\":" + std::to_string(st.launchfx) + ",\"autonext\":" + std::to_string(st.autonext) + ",\"plbak\":" + (st.pl_bak ? "true" : "false") + ",\"tint\":" + std::to_string(st.tint) + ",\"playlist\":" + json_str(st.playlist) + ",\"users\":" + users_json() + ",\"gamehide\":" + (st.game_hide ? "true" : "false") +
+	                ",\"animation\":" + std::to_string(st.animation) + ",\"animationspeed\":" + std::to_string(st.animation_speed) +
+	                ",\"animationstatus\":" + json_str(st.animation_status) + ",\"gpurenderer\":" + gpu_renderer + ",\"content\":" + json_str(st.content) +
 	                ",\"ip\":" + json_str(st.ip) + ",\"port\":" + std::to_string(kWebPort) + ",\"games\":" + json_str(games_text()) + ",\"game\":" + json_str(st.game) + ",\"status\":" + json_str(st.status) + ",\"current\":" + json_str(st.current) + ",\"main4k\":false,\"videos\":[";
 	const std::vector<std::string> fav = favorites();
 	for (size_t i = 0; i < st.videos.size(); ++i) {
@@ -132,6 +155,24 @@ void reply(int fd, const char* status, const char* type, const void* body, size_
 	send_all(fd, head, static_cast<size_t>(n));
 	send_all(fd, body, len);
 }
+
+#if LIVESHELL_NATIVE_WEB_PROBE
+void reply_native_probe(int fd) {
+	const size_t len = static_cast<size_t>(liveshell_native_probe_html_end - liveshell_native_probe_html);
+	char head[768];
+	const int n = snprintf(head, sizeof(head),
+	                       "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %zu\r\n"
+	                       "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+	                       "Referrer-Policy: no-referrer\r\n"
+	                       "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; "
+	                       "style-src 'unsafe-inline'; connect-src 'none'; img-src 'none'; object-src 'none'; "
+	                       "base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n"
+	                       "Connection: close\r\n\r\n", len);
+	if (n < 0 || static_cast<size_t>(n) >= sizeof(head)) return;
+	send_all(fd, head, static_cast<size_t>(n));
+	send_all(fd, liveshell_native_probe_html, len);
+}
+#endif
 
 void reply_json(int fd, const std::string& json) {
 	reply(fd, "200 OK", "application/json", json.data(), json.size());
@@ -441,7 +482,7 @@ void save_thumb(int fd, int i, const char* headers, const char* body, size_t hav
 		return;
 	}
 	std::string data(body, have < static_cast<size_t>(size) ? have : static_cast<size_t>(size));
-	char        chunk[16 * 1024];
+	static thread_local char chunk[16 * 1024];
 	while (data.size() < static_cast<size_t>(size)) {
 		const ssize_t got = recv(fd, chunk, sizeof(chunk), 0);
 		if (got <= 0) {
@@ -540,6 +581,54 @@ void save_upload(int fd, const std::string& query, const char* headers, const ch
 	reply_json(fd, result_json(true, ""));
 }
 
+bool content_query_name(const std::string& query, std::string& name) {
+	bool found = false;
+	for (size_t start = 0; start < query.size();) {
+		const size_t end = query.find('&', start);
+		const std::string field = query.substr(start, end == std::string::npos ? end : end - start);
+		if (field.rfind("name=", 0) == 0) { if (found) return false; name = url_decode(field.substr(5)); found = true; }
+		if (end == std::string::npos) break;
+		start = end + 1;
+	}
+	return found && content_name_valid(name);
+}
+
+void save_content_upload(int fd, const std::string& query, const char* headers, const char* body, size_t have) {
+	std::string name;
+	const char* cl = strcasestr(headers, "\nContent-Length:");
+	char* last = nullptr; errno = 0;
+	const long long size = cl != nullptr ? strtoll(cl + 16, &last, 10) : 0;
+	if (!content_query_name(query, name) || size < 12 || size > 32 * 1024 * 1024 || errno != 0 ||
+	    last == nullptr || (*last != '\r' && *last != '\n') || strcasestr(cl + 1, "\nContent-Length:") != nullptr || strcasestr(headers, "\nTransfer-Encoding:") != nullptr) {
+		reply_json(fd, result_json(false, "A safe .lsw filename and Content-Length of 12 bytes to 32 MiB are required")); return;
+	}
+	static std::mutex upload_lock;
+	std::lock_guard<std::mutex> lock(upload_lock); // one .part writer at a time
+	const std::string part = "/data/LiveShell/video/.content/" + name + ".part";
+	const int f = open(part.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0666);
+	if (f < 0) { reply_json(fd, result_json(false, "Cannot write the content library")); return; }
+	auto put = [&](const char* data, size_t count) {
+		while (count != 0) { const ssize_t wrote = write(f, data, count); if (wrote < 0 && errno == EINTR) continue; if (wrote <= 0) return false; data += wrote; count -= static_cast<size_t>(wrote); } return true;
+	};
+	const size_t first = std::min(have, static_cast<size_t>(size));
+	bool ok = put(body, first); size_t done = first;
+	// This helper can be inlined into every HTTP handler. Keep the buffer off
+	// the small default PS5 thread stack, including for ordinary GET requests.
+	std::vector<char> chunk(64 * 1024);
+	while (ok && done < static_cast<size_t>(size)) {
+		const ssize_t got = recv(fd, chunk.data(), std::min(chunk.size(), static_cast<size_t>(size) - done), 0);
+		if (got < 0 && errno == EINTR) continue;
+		if (got <= 0) { ok = false; break; }
+		ok = put(chunk.data(), static_cast<size_t>(got)); done += static_cast<size_t>(got);
+	}
+	if (close(f) != 0) ok = false;
+	std::string error;
+	if (ok && done == static_cast<size_t>(size)) ok = finish_content_upload(name, error);
+	else { ok = false; error = "Content upload stopped before the end"; }
+	if (!ok) unlink(part.c_str());
+	reply_json(fd, result_json(ok, error));
+}
+
 bool from_lan(int fd) {
 	sockaddr_in peer {};
 	socklen_t   len = sizeof(peer);
@@ -577,7 +666,9 @@ void handle(int fd) {
 
 	std::string error;
 	if (post) {
-		if (path == "/api/upload") {
+		if (path == "/api/content_upload") {
+			save_content_upload(fd, query, headers, body, have);
+		} else if (path == "/api/upload") {
 			save_upload(fd, query, headers, body, have);
 		} else if (path == "/api/avatar") { // ?id=<user id>, raw body: an (animated) PNG, at most 16 MB
 			const char* cl   = strcasestr(headers, "\nContent-Length:");
@@ -641,7 +732,7 @@ void handle(int fd) {
 			const char* cl   = strcasestr(headers, "\nContent-Length:");
 			const long  size = cl != nullptr ? strtol(cl + 16, nullptr, 10) : 0;
 			std::string data(body, have < static_cast<size_t>(std::max(0L, size)) ? have : static_cast<size_t>(std::max(0L, size)));
-			char        chunk[16 * 1024];
+			static thread_local char chunk[16 * 1024];
 			while (size > 0 && size <= 2 * 1024 * 1024 && data.size() < static_cast<size_t>(size)) {
 				const ssize_t got = recv(fd, chunk, sizeof(chunk), 0);
 				if (got <= 0) {
@@ -655,6 +746,15 @@ void handle(int fd) {
 		} else {
 			reply_404(fd);
 		}
+#if LIVESHELL_NATIVE_WEB_PROBE
+	} else if (path == "/native-render-probe") {
+		sockaddr_in peer {};
+		socklen_t peer_len = sizeof(peer);
+		const bool local = getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &peer_len) == 0 &&
+		                   peer.sin_family == AF_INET && peer.sin_addr.s_addr == htonl(INADDR_LOOPBACK);
+		if (local) reply_native_probe(fd);
+		else reply_404(fd);
+#endif
 	} else if (path == "/api/log") {
 		// Page-side problems (video preview, stills) end up in liveshell.log.
 		const std::string raw = query.rfind("m=", 0) == 0 ? query.substr(2) : query;
@@ -783,6 +883,19 @@ void handle(int fd) {
 		const size_t id = query.find("id="), on = query.find("on=");
 		const bool   ok = id != std::string::npos && set_user_on(atoi(query.c_str() + id + 3), on != std::string::npos && query[on + 3] == '1');
 		reply_json(fd, result_json(ok, error));
+	} else if (path == "/api/content") {
+		reply_json(fd, content_library_json());
+	} else if (path == "/api/content_select") {
+		std::string name;
+		const bool valid = content_query_name(query, name);
+		if (!valid) error = "Invalid content filename";
+		reply_json(fd, result_json(valid && select_content(name, error), error));
+	} else if (path == "/api/animation") { // ?m=0..4&s=25..200 (4 requires valid selected content)
+		int mode = 0, speed = 100;
+		const bool valid = liveshell_scene::query_integer(query, "m", 0, liveshell_scene::maximum_mode, mode) &&
+		                   liveshell_scene::query_integer(query, "s", 25, 200, speed);
+		if (!valid) error = "Scene must be 0..4 and speed 25..200";
+		reply_json(fd, result_json(valid && set_animation(mode, speed, error), error));
 	} else if (path == "/api/tint") { // ?v=0..5
 		const size_t v = query.find("v=");
 		set_tint(v == std::string::npos ? 0 : atoi(query.c_str() + v + 2));

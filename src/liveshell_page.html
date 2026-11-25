@@ -383,6 +383,9 @@ body.noside .side{display:none}
  <div class="opt ctlopt"><div><b>Dim</b></div><div class="segs" data-mirror-segs="#dimctl"></div></div>
  <div class="opt ctlopt"><div><b>Vignette</b></div><div class="segs" data-mirror-segs=".side .segs.look[data-l='2']"></div></div>
  <div class="opt ctlopt"><div><b>Haze</b></div><div class="segs" data-mirror-segs=".side .segs.look[data-l='3']"></div></div>
+ <div class="opt ctlopt"><div><b>Background</b><span>Real-time scenes replace videos on all tiles. Choose Video to restore your clips.</span></div><div class="segs" data-mirror-segs="#scenectl"></div></div>
+ <div class="opt ctlopt"><div><b>Scene speed</b></div><div class="segs" data-mirror-segs="#scenespeed"></div></div>
+ <div class="opt ctlopt"><div class="ctl" id="importedcontrols"></div></div>
  <div class="opt ctlopt"><div><b>Colour layer</b><span>Tints the picture. With Dim up, it becomes a darker colour grade.</span></div><div class="segs" data-mirror-segs="#tintctl"></div></div>
 </div></div></div>
 </div>
@@ -433,6 +436,9 @@ body.noside .side{display:none}
   <div class="ctl"><h3>Dim</h3><div class="segs" id="dimctl"><button class="seg" data-v="0">Off</button><button class="seg" data-v="25">25</button><button class="seg" data-v="50">50</button><button class="seg" data-v="60">60</button><button class="seg" data-v="70">70</button><button class="seg" data-v="80">80</button></div></div>
   <div class="ctl"><h3>Vignette</h3><div class="segs look" data-l="2" data-k="vignette"><button class="seg" data-v="0">Off</button><button class="seg" data-v="1">Light</button><button class="seg" data-v="2">Strong</button></div></div>
   <div class="ctl"><h3>Haze</h3><div class="segs look" data-l="3" data-k="haze"><button class="seg" data-v="0">Off</button><button class="seg" data-v="1">Light</button><button class="seg" data-v="2">Strong</button></div></div>
+  <div class="ctl"><h3>Background</h3><div class="segs tints" id="scenectl"></div><p>Real-time scenes replace videos on all tiles. Choose Video to restore your clips.</p></div>
+  <div class="ctl"><h3>Scene speed</h3><div class="segs" id="scenespeed"></div></div>
+  <div class="ctl" id="importedcontrolsSide"></div>
   <div class="ctl"><h3>Colour layer</h3><div class="segs tints" id="tintctl"></div></div>
  </div></div></div>
  <div class="sec" data-acc="quick"><button class="acc" onclick="acc(this)" aria-expanded="false"><h4>Quick settings</h4><span class="accv" id="av-quick"></span><svg width="14" height="14" viewBox="0 0 14 14"><path d="M3.5 5.25L7 8.75l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button><div class="accb"><div class="acci">
@@ -482,7 +488,7 @@ function get(u,cb){var x=new XMLHttpRequest();x.open('GET',u);x.onload=function(
 function plog(m){var x=new XMLHttpRequest();x.open('GET','/api/log?m='+encodeURIComponent(m));x.send()}
 // The main wallpaper's resolution for the texts: "4K" or "2K" (a big one; its badge).
 function mainRes(){var i=cur();return i>=0&&(S.videos[i].res=='2K'||S.videos[i].res=='4K')?S.videos[i].res:'4K'}
-function cur(){if(!S)return -1;for(var i=0;i<S.videos.length;i++)if(S.videos[i].path==S.current)return i;return -1}
+function cur(){if(!S||S.animation)return -1;for(var i=0;i<S.videos.length;i++)if(S.videos[i].path==S.current)return i;return -1}
 function shown(v){return tab=='all'||v.where.indexOf(tab)==0}
 
 // The banner is the only video on the page (the home screen already decodes one).
@@ -504,13 +510,15 @@ function banner(i){
 }
 var bannerBad='',coverTried={};
 function coverOnce(i){var v=S&&S.videos[i];if(!v||coverTried[v.path])return;coverTried[v.path]=1;get('/api/cover?i='+i,function(r){if(r.ok)poll()})}
-function showCurrent(){var i=cur(),v=banner(i);if(v){v.onerror=function(){bannerBad=S&&i>=0?S.videos[i].path:'';plog('banner video error '+(v.error&&v.error.code));v.parentNode&&v.parentNode.removeChild(v)}}}
+function showCurrent(){var i=S.animation?-1:cur(),v=banner(i);if(v){v.onerror=function(){bannerBad=S&&i>=0?S.videos[i].path:'';plog('banner video error '+(v.error&&v.error.code));v.parentNode&&v.parentNode.removeChild(v)}}}
 
 function stateText(){
  var s=S.status||'';
  if(busy)return'Switching';
  if(!S.enabled)return'Wallpaper is off';
  if(S.game&&S.gamepause)return'Paused while a game runs';
+ if(S.animation==4||S.animation==5){var a=S.animationstatus||'';if(a.indexOf('state=failed')>=0)return'Imported wallpaper could not render';if(a.indexOf('state=rendering')>=0){if(S.animation==5&&/(^|\s)backend=gpu(\s|$)/.test(a))return'Imported wallpaper is rendering on GPU';if(S.animation==5&&/(^|\s)backend=cpu(\s|$)/.test(a))return'Imported wallpaper is rendering in compatibility mode';return'Imported wallpaper is rendering'}if(a.indexOf('state=paused')>=0)return'Imported wallpaper paused';return'Imported wallpaper selected'}
+ if(S.animation)return SCENES[S.animation]+' selected (real-time)';
  if(s.indexOf('playing')==0)return'On your home screen';
  if(s.indexOf('failed')==0)return'This video could not play. Try a 1080p .mp4';
  if(s.indexOf('start')==0||s.indexOf('stop')==0)return'Switching';
@@ -535,7 +543,7 @@ function acc(b){var me=b.parentNode,all=document.querySelectorAll('.side .sec'),
  for(var k=0;k<all.length;k++){all[k].querySelector('.accb').addEventListener('transitionend',function(e){if(e.propertyName=='height'&&this.parentNode.className.indexOf(' open')>=0)this.style.height='auto'});
   accSet(all[k],all[k].getAttribute('data-acc')==last,true)}})();
 var VQ='';function shownQ(v){return shown(v)&&(!VQ||nice(v.name).toLowerCase().indexOf(VQ)>=0)}
-function render(){accVals();
+function render(){accVals();sceneControls();
  var i=cur(),live=S.enabled&&S.status.indexOf('playing')==0;
  $('dot').className='dot'+(live?' live':'');
  $('st').textContent=stateText();
@@ -545,7 +553,7 @@ function render(){accVals();
  var sg=$('dimctl').querySelectorAll('.seg');for(var q=0;q<sg.length;q++)sg[q].className='seg'+(+sg[q].getAttribute('data-v')==S.dim?' on':'');
  bannerLook();
  var sv=$('volctl').querySelectorAll('.seg'),vol=S.volume==null?100:S.volume;for(var q=0;q<sv.length;q++)sv[q].className='seg'+(+sv[q].getAttribute('data-v')==vol?' on':'');
- $('title').textContent=i>=0?nice(S.videos[i].name):(S.videos.length?'Pick a video below':'Nothing yet');
+ $('title').textContent=S.animation?SCENES[S.animation]:i>=0?nice(S.videos[i].name):(S.videos.length?'Pick a video below':'Nothing yet');
  $('addr').textContent=S.ip?'http://'+S.ip+':'+S.port:'No network address';
  $('addr2').innerHTML=S.ip?'Upload videos at <b>'+S.ip+':'+S.port+'</b>':'';
  var setv=tab=='settings';
@@ -556,7 +564,7 @@ function render(){accVals();
  var list=S.videos.filter(shownQ);
  $('cnt').textContent=list.length?list.length:'';
  $('empty').style.display=S.videos.length?'none':'block';
- var nk=i>=0?S.videos[i].path+(S.videos[i].thumb?'#':''):'';
+ var nk=S.animation?'scene:'+S.animation:i>=0?S.videos[i].path+(S.videos[i].thumb?'#':''):'';
  if(nk!=nowKey){nowKey=nk;showCurrent()}
  var vl=[];S.videos.forEach(function(v,n){if(shownQ(v))vl.push(n)});var vpages=Math.max(1,Math.ceil(vl.length/VPER));if(vpage>=vpages)vpage=vpages-1;
  var k=tab+'|'+vpage+'|'+VQ+'|'+S.current+'|'+S.videos.map(function(v){return v.path+(v.fav?'*':'')+v.why}).join('|');
@@ -595,7 +603,7 @@ function vPage(k){vpage=k;key='';render();var b=$('vpages').querySelector('.pg.o
 function setTab(t){if(t!=tab)vpage=0;tab=t;document.body.className=t=='settings'?'noside':'';var b=$('tabs').querySelectorAll('.tab');for(var n=0;n<b.length;n++)b[n].className='tab'+(b[n].getAttribute('data-t')==t?' on':'');key='';if(S)render()}
 function poll(){if(busy)return;get('/api/state',function(s){if(s.videos){S=s;render()}})}
 function act(u,start,done){if(busy||!S)return;busy=true;toast(start);render();get(u,function(r){busy=false;toast(r.ok?done:(r.error||'That did not work. Check liveshell.log'));poll()})}
-function pick(n){var v=S.videos[n];if(v.path==S.current&&S.enabled)return;act('/api/select?i='+n,'Switching to '+bare(v.name),'Now playing '+bare(v.name))}
+function pick(n){var v=S.videos[n];if(v.path==S.current&&S.enabled&&!S.animation)return;act('/api/select?i='+n,'Switching to '+bare(v.name),'Now playing '+bare(v.name))}
 // On/off: flip the switch at once, undo it if the console says no.
 function power(){
  if(!S)return;
@@ -726,6 +734,18 @@ var LFX=['Default','Cinematic','Slow fade'];  // Default = the normal fade
 function lfxSet(m){if(!S)return;S.launchfx=m;render();get('/api/launchfx?m='+m,function(){toast('Game launch effect: '+LFX[m]);poll()})}
 function lfxNext(){if(S)lfxSet(((S.launchfx||0)+1)%LFX.length)}
 // Picture -> Colour layer (a tint of the dim layer).
+var SCENES=['Video','Aurora','Waves','Starfield','Imported','Imported (GPU)'];
+var contentItems=[],contentLoaded=false,contentLoading=false;
+function sceneControls(){segRow('scenectl',S.gpurenderer?SCENES:SCENES.slice(0,5),S.animation||0,'sceneSet');segRow('scenespeed',['Slow','Normal','Fast'],(S.animationspeed||100)<=50?0:(S.animationspeed||100)>=200?2:1,'sceneSpeed');contentControls();if(!contentLoaded)contentRefresh()}
+function sceneSave(m,s){if(!S||busy)return;if(m==5&&!S.gpurenderer){toast('GPU playback is unavailable');return}if((m==4||m==5)&&!S.content){contentSelect('');return}if(m==4&&S.animation!=5){contentSelect(S.content);return}busy=true;get('/api/animation?m='+m+'&s='+s,function(r){busy=false;if(!r.ok)toast(r.error||'Could not change scene');poll()})}
+function sceneSet(m){if(S)sceneSave(m,S.animationspeed||100)}
+function sceneSpeed(n){if(!S)return;if(S.animation==4||S.animation==5){toast('Imported wallpapers use their own timing');return}sceneSave(S.animation||0,[50,100,200][n])}
+function contentRequest(method,url,body,cb){var x=new XMLHttpRequest(),done=false;function finish(r){if(done)return;done=true;cb(r)}try{x.open(method,url);x.timeout=45000;if(method=='POST')x.setRequestHeader('Content-Type','application/octet-stream');x.onload=function(){var r;try{r=JSON.parse(x.responseText)}catch(e){r={ok:false,error:'Invalid server response'}}if(!r||typeof r!='object')r={ok:false,error:'Invalid server response'};if(x.status<200||x.status>=300)r={ok:false,error:r.error||'Wallpaper request failed'};finish(r)};x.onerror=function(){finish({ok:false,error:'Network error. Try again.'})};x.ontimeout=function(){finish({ok:false,error:'Wallpaper request timed out'})};x.onabort=function(){finish({ok:false,error:'Wallpaper request cancelled'})};x.send(body)}catch(e){finish({ok:false,error:'Could not send wallpaper request'})}}
+function contentControls(){['importedcontrols','importedcontrolsSide'].forEach(function(id){var b=$(id);if(!b)return;var h='<label for="'+id+'-select">Imported wallpapers</label><select id="'+id+'-select" onchange="contentSelect(this.value)"><option value="">Choose a bundle</option>';contentItems.forEach(function(v){h+='<option value="'+esc(v.name)+'"'+(S&&S.content==v.name?' selected':'')+'>'+esc(v.title||v.name)+' ('+esc(v.type||'project')+')</option>'});h+='</select> <button class="seg" onclick="contentRefresh()">Refresh</button><p>Prepare .lsw bundles with the offline importer. Playback runs entirely on PS5.</p><input id="'+id+'-file" type="file" accept=".lsw" aria-label="Choose .lsw bundle"><button class="seg" onclick="contentUpload(\''+id+'\')">Upload .lsw</button><p id="'+id+'-warnings" style="white-space:pre-wrap"></p>';if(S&&S.gpurenderer)h+='<p>Imported (GPU) uses GPU rendering when available. Compatibility playback continues if the GPU helper is closed.</p>';if(b.getAttribute('data-content-html')!=h){b.innerHTML=h;b.setAttribute('data-content-html',h)}});contentWarnings(S&&S.content)}
+function contentWarnings(name){var item=null;contentItems.forEach(function(v){if(v.name==name)item=v});var text=item&&Array.isArray(item.warnings)?item.warnings.filter(function(w){return typeof w=='string'}).join('\n'):'';['importedcontrols','importedcontrolsSide'].forEach(function(id){var el=$(id+'-warnings');if(el)el.textContent=text?'Compatibility: '+text:''})}
+function contentRefresh(){if(contentLoading)return;contentLoaded=true;contentLoading=true;contentRequest('GET','/api/content',null,function(r){contentLoading=false;if(!r||!Array.isArray(r.items)){toast(r&&r.error||'Could not list imported wallpapers');return}contentItems=r.items.filter(function(v){return v&&typeof v.name=='string'&&/\.lsw$/i.test(v.name)});contentControls()})}
+function contentSelect(name){if(!S||busy)return;if(!name){toast('Choose an imported wallpaper in Picture settings');var el=$('importedcontrols-select')||$('importedcontrolsSide-select');if(el&&el.focus)el.focus();return}contentWarnings(name);busy=true;contentRequest('GET','/api/content_select?name='+encodeURIComponent(name),null,function(r){busy=false;if(!r.ok)toast(r.error||'Could not select imported wallpaper');poll()})}
+function contentUpload(id){if(busy)return;var input=$(id+'-file'),file=input&&input.files&&input.files[0];if(!file){toast('Choose a .lsw bundle first');return}if(!/\.lsw$/i.test(file.name)||file.size<=0||file.size>32*1024*1024){toast('Choose a .lsw bundle up to 32 MiB');return}busy=true;contentRequest('POST','/api/content_upload?name='+encodeURIComponent(file.name),file,function(r){busy=false;if(!r.ok){toast(r.error||'Could not upload bundle');return}input.value='';toast('Bundle uploaded. Choose it to play.');contentRefresh();poll()})}
 var TINTS=['Default','Warm','Cool','Rose','Teal','Violet'];
 function tintSet(v){if(!S)return;S.tint=v;render();get('/api/tint?v='+v,function(){poll()})}
 function segRow(id,vals,cur,fn){var b=$(id);if(!b)return;var h=vals.map(function(n,i){return'<button class="seg'+(cur==i?' on':'')+'" onclick="'+fn+'('+i+')">'+n+'</button>'}).join('');if(b.innerHTML!=h)b.innerHTML=h}

@@ -439,6 +439,9 @@ h2 span{font-size:15px;color:var(--dim);font-weight:400}
  <div class="ctl"><b>Dim</b><div class="segs" id="dimctl"><button class="seg" data-v="0">Off</button><button class="seg" data-v="25">25</button><button class="seg" data-v="50">50</button><button class="seg" data-v="60">60</button><button class="seg" data-v="70">70</button><button class="seg" data-v="80">80</button></div></div>
  <div class="ctl"><b>Vignette</b><div class="segs look" data-l="2" data-k="vignette"><button class="seg" data-v="0">Off</button><button class="seg" data-v="1">Light</button><button class="seg" data-v="2">Strong</button></div></div>
  <div class="ctl"><b>Haze</b><div class="segs look" data-l="3" data-k="haze"><button class="seg" data-v="0">Off</button><button class="seg" data-v="1">Light</button><button class="seg" data-v="2">Strong</button></div></div>
+ <div class="ctl"><b>Background</b><div class="segs tints" id="scenectl"></div><p>Real-time scenes replace videos on all tiles. Choose Video to restore your clips.</p></div>
+ <div class="ctl"><b>Scene speed</b><div class="segs" id="scenespeed"></div></div>
+ <div class="ctl" id="importedcontrols"></div>
  <div class="ctl"><b>Colour layer</b><div class="segs tints" id="tintctl"></div><p>Tints the picture. With Dim up, it becomes a darker colour grade.</p></div>
 </div>
 </section>
@@ -500,11 +503,12 @@ function toast(t){var e=$('toast');e.textContent=t;e.style.display='block';clear
 function get(u,cb){var x=new XMLHttpRequest();x.open('GET',u);x.onload=function(){var r;try{r=JSON.parse(x.responseText)}catch(e){r={ok:false}}cb(r)};x.onerror=function(){busy=false;toast('LiveShell Engine is not running on the PS5')};x.send()}
 // The main wallpaper's resolution for the texts: "4K" or "2K" (a big one; its badge).
 function mainRes(){var i=cur();return i>=0&&(S.videos[i].res=='2K'||S.videos[i].res=='4K')?S.videos[i].res:'4K'}
-function cur(){if(!S)return -1;for(var i=0;i<S.videos.length;i++)if(S.videos[i].path==S.current)return i;return -1}
+function cur(){if(!S||S.animation)return -1;for(var i=0;i<S.videos.length;i++)if(S.videos[i].path==S.current)return i;return -1}
 function sw(id,on){var e=$(id);if(e)e.className=e.className.replace(/ on\b/,'')+(on?' on':'')}
 function segs(id,val){var b=$(id).querySelectorAll('.seg');for(var q=0;q<b.length;q++)b[q].className='seg'+(+b[q].getAttribute('data-v')==val?' on':'')}
 
 function render(){
+ sceneControls();
  sw('power',S.enabled);$('ptext').textContent=S.enabled?'Wallpaper on':'Wallpaper off';
  $('cnt').textContent=S.videos.length||'';
  var i=cur(),h='',ids=vShown(),vpages=Math.max(1,Math.ceil(ids.length/VPER));if(vpage>=vpages)vpage=vpages-1;
@@ -544,7 +548,7 @@ function grabFrame(n){var el=document.createElement('video'),over=false,done=fun
  el.onseeked=function(){try{var c=document.createElement('canvas');c.width=1280;c.height=720;var x=c.getContext('2d'),r=Math.max(1280/el.videoWidth,720/el.videoHeight),w=el.videoWidth*r,h=el.videoHeight*r;
   x.drawImage(el,(1280-w)/2,(720-h)/2,w,h);c.toBlob(function(b){if(!b||b.size<3000){done();return}var q=new XMLHttpRequest();q.open('POST','/thumb?i='+n);q.onloadend=function(){done();poll()};q.send(b)},'image/jpeg',.85)}catch(e){done()}};
  el.onerror=done;setTimeout(done,60000);el.src='/video?i='+n}
-function play(n){if(busy||!S||(S.videos[n]&&S.videos[n].path==S.current&&S.enabled))return;busy=true;toast('Switching to '+nice(S.videos[n].name));get('/api/select?i='+n,function(r){busy=false;toast(r.ok?'Now the main video on the PS5':(r.error||'That did not work'));poll()})}
+function play(n){if(busy||!S||(S.videos[n]&&S.videos[n].path==S.current&&S.enabled&&!S.animation))return;busy=true;toast('Switching to '+nice(S.videos[n].name));get('/api/select?i='+n,function(r){busy=false;toast(r.ok?'Now the main video on the PS5':(r.error||'That did not work'));poll()})}
 function arm(b,label){if(b.className.indexOf('armed')>=0)return true;b.className+=' armed';var old=b.textContent;b.textContent=label;setTimeout(function(){if(b.parentNode){b.className=b.className.replace(' armed','');b.textContent=old}},3000);return false}
 // Favorite: pinned at the top of the list until un-favorited (the console keeps the list).
 function fav(n){var v=S.videos[n];if(!v||busy)return;var on=!v.fav;busy=true;
@@ -679,6 +683,18 @@ var LFX=['Default','Cinematic','Slow fade'];  // Default = the normal fade
 function lfxSet(m){if(!S)return;S.launchfx=m;render();get('/api/launchfx?m='+m,function(){toast('Game launch effect: '+LFX[m]);poll()})}
 function lfxNext(){if(S)lfxSet(((S.launchfx||0)+1)%LFX.length)}
 // Picture -> Colour layer (a tint of the dim layer).
+var SCENES=['Video','Aurora','Waves','Starfield','Imported','Imported (GPU)'];
+var contentItems=[],contentLoaded=false,contentLoading=false;
+function sceneControls(){segRow('scenectl',S.gpurenderer?SCENES:SCENES.slice(0,5),S.animation||0,'sceneSet');segRow('scenespeed',['Slow','Normal','Fast'],(S.animationspeed||100)<=50?0:(S.animationspeed||100)>=200?2:1,'sceneSpeed');contentControls();if(!contentLoaded)contentRefresh()}
+function sceneSave(m,s){if(!S||busy)return;if(m==5&&!S.gpurenderer){toast('GPU playback is unavailable');return}if((m==4||m==5)&&!S.content){contentSelect('');return}if(m==4&&S.animation!=5){contentSelect(S.content);return}busy=true;get('/api/animation?m='+m+'&s='+s,function(r){busy=false;if(!r.ok)toast(r.error||'Could not change scene');poll()})}
+function sceneSet(m){if(S)sceneSave(m,S.animationspeed||100)}
+function sceneSpeed(n){if(!S)return;if(S.animation==4||S.animation==5){toast('Imported wallpapers use their own timing');return}sceneSave(S.animation||0,[50,100,200][n])}
+function contentRequest(method,url,body,cb){var x=new XMLHttpRequest(),done=false;function finish(r){if(done)return;done=true;cb(r)}try{x.open(method,url);x.timeout=45000;if(method=='POST')x.setRequestHeader('Content-Type','application/octet-stream');x.onload=function(){var r;try{r=JSON.parse(x.responseText)}catch(e){r={ok:false,error:'Invalid server response'}}if(!r||typeof r!='object')r={ok:false,error:'Invalid server response'};if(x.status<200||x.status>=300)r={ok:false,error:r.error||'Wallpaper request failed'};finish(r)};x.onerror=function(){finish({ok:false,error:'Network error. Try again.'})};x.ontimeout=function(){finish({ok:false,error:'Wallpaper request timed out'})};x.onabort=function(){finish({ok:false,error:'Wallpaper request cancelled'})};x.send(body)}catch(e){finish({ok:false,error:'Could not send wallpaper request'})}}
+function contentControls(){['importedcontrols','importedcontrolsSide'].forEach(function(id){var b=$(id);if(!b)return;var h='<label for="'+id+'-select">Imported wallpapers</label><select id="'+id+'-select" onchange="contentSelect(this.value)"><option value="">Choose a bundle</option>';contentItems.forEach(function(v){h+='<option value="'+esc(v.name)+'"'+(S&&S.content==v.name?' selected':'')+'>'+esc(v.title||v.name)+' ('+esc(v.type||'project')+')</option>'});h+='</select> <button class="seg" onclick="contentRefresh()">Refresh</button><p>Prepare .lsw bundles with the offline importer. Playback runs entirely on PS5.</p><input id="'+id+'-file" type="file" accept=".lsw" aria-label="Choose .lsw bundle"><button class="seg" onclick="contentUpload(\''+id+'\')">Upload .lsw</button><p id="'+id+'-warnings" style="white-space:pre-wrap"></p>';if(S&&S.gpurenderer)h+='<p>Imported (GPU) uses GPU rendering when available. Compatibility playback continues if the GPU helper is closed.</p>';if(b.getAttribute('data-content-html')!=h){b.innerHTML=h;b.setAttribute('data-content-html',h)}});contentWarnings(S&&S.content)}
+function contentWarnings(name){var item=null;contentItems.forEach(function(v){if(v.name==name)item=v});var text=item&&Array.isArray(item.warnings)?item.warnings.filter(function(w){return typeof w=='string'}).join('\n'):'';['importedcontrols','importedcontrolsSide'].forEach(function(id){var el=$(id+'-warnings');if(el)el.textContent=text?'Compatibility: '+text:''})}
+function contentRefresh(){if(contentLoading)return;contentLoaded=true;contentLoading=true;contentRequest('GET','/api/content',null,function(r){contentLoading=false;if(!r||!Array.isArray(r.items)){toast(r&&r.error||'Could not list imported wallpapers');return}contentItems=r.items.filter(function(v){return v&&typeof v.name=='string'&&/\.lsw$/i.test(v.name)});contentControls()})}
+function contentSelect(name){if(!S||busy)return;if(!name){toast('Choose an imported wallpaper in Picture settings');var el=$('importedcontrols-select')||$('importedcontrolsSide-select');if(el&&el.focus)el.focus();return}contentWarnings(name);busy=true;contentRequest('GET','/api/content_select?name='+encodeURIComponent(name),null,function(r){busy=false;if(!r.ok)toast(r.error||'Could not select imported wallpaper');poll()})}
+function contentUpload(id){if(busy)return;var input=$(id+'-file'),file=input&&input.files&&input.files[0];if(!file){toast('Choose a .lsw bundle first');return}if(!/\.lsw$/i.test(file.name)||file.size<=0||file.size>32*1024*1024){toast('Choose a .lsw bundle up to 32 MiB');return}busy=true;contentRequest('POST','/api/content_upload?name='+encodeURIComponent(file.name),file,function(r){busy=false;if(!r.ok){toast(r.error||'Could not upload bundle');return}input.value='';toast('Bundle uploaded. Choose it to play.');contentRefresh();poll()})}
 var TINTS=['Default','Warm','Cool','Rose','Teal','Violet'];
 function tintSet(v){if(!S)return;S.tint=v;render();get('/api/tint?v='+v,function(){poll()})}
 function segRow(id,vals,cur,fn){var b=$(id);if(!b)return;var h=vals.map(function(n,i){return'<button class="seg'+(cur==i?' on':'')+'" onclick="'+fn+'('+i+')">'+n+'</button>'}).join('');if(b.innerHTML!=h)b.innerHTML=h}

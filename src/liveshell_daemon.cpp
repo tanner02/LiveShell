@@ -13,7 +13,15 @@
  *   /system_tmp/liveshell/status.txt  what ShellUI is doing: playing <path> / stopped / failed <rc>
  */
 #include "liveshell.hpp"
+#include "liveshell_content.hpp"
+#include "liveshell_scene_options.hpp"
+#ifdef LIVESHELL_GPU_FRAME_BRIDGE
+#include "liveshell_scene_source_store.hpp"
+#include "liveshell_scene_source_cache.hpp"
+#include "liveshell_content_request.hpp"
+#endif
 #include "zstd_decompress.h"
+#include "cJSON.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -126,6 +134,10 @@ std::vector<Playlist> g_playlists;     // one is on at most (guarded by g_ctl)
 time_t                g_cycle_at = 0;  // when the main wallpaper last changed (by hand or by a playlist)
 std::atomic<int32_t> g_fg_user {-1}; // the signed-in console user (-1 = not known yet)
 int         g_dim      = 25;    // default on: clips are often bright
+int         g_animation = 0, g_animation_speed = 100;
+constexpr const char* kContentDir = "/data/LiveShell/video/.content";
+std::string g_content;
+uint64_t g_content_revision = [] { const auto value = static_cast<uint64_t>(time(nullptr)); return value ? value : UINT64_C(1); }();
 int         g_volume   = 100;   // sound of clips that have it, 0..100 %
 int         g_looks[4] = {0, 0, 0, 0}; // bottom fade, top fade, vignette, haze: 0 off, 1 light, 2 strong
 bool        g_shuffle  = false; // a random clip each time the payload starts (off by default)
@@ -161,6 +173,8 @@ constexpr const char* kOptsFile = "/system_tmp/liveshell/opts.txt";
 constexpr const char* kOptNames[] = {"dim.txt", "volume.txt", "menus.txt", "storeonly.txt", "looks.txt", "parallax.txt", "resume.txt", "launchfx.txt", "tint.txt", "gameopen.txt", "gamealive.txt", "window.txt"};
 
 const char* opt_name(const char* path) {
+	if (strcmp(path, "/system_tmp/liveshell/content.txt") == 0) return "content.txt";
+	if (strcmp(path, "/system_tmp/liveshell/animation.txt") == 0) return "animation.txt";
 	const char* base = strrchr(path, '/');
 	base             = base != nullptr ? base + 1 : path;
 	if (strncmp(path, "/system_tmp/liveshell/", 22) != 0) {
@@ -424,6 +438,132 @@ void restart_shellui() {
 	log("restart: SceShellUI %d ended, the system starts a new one", static_cast<int>(pid));
 }
 
+// ---- bounded local content bundles ------------------------------------------------------------
+bool content_filename(const std::string& name) {
+	if (name.size() < 5 || name.size() > 80 || name.compare(name.size() - 4, 4, ".lsw") != 0) return false;
+	for (size_t i = 0; i + 4 < name.size(); ++i) {
+		const unsigned char c = static_cast<unsigned char>(name[i]);
+		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) return false;
+	}
+	return true;
+}
+bool content_read_exact(int fd, void* data, size_t count) {
+	auto* p = static_cast<char*>(data);
+	while (count != 0) {
+		const ssize_t n = read(fd, p, count);
+		if (n < 0 && errno == EINTR) continue;
+		if (n <= 0) return false;
+		p += n; count -= static_cast<size_t>(n);
+	}
+	return true;
+}
+cJSON* content_field(const cJSON* object, const char* key) { return cJSON_GetObjectItemCaseSensitive(object, key); }
+bool content_uint(const cJSON* item, uint64_t maximum, uint64_t& result) {
+	if (!cJSON_IsNumber(item) || !std::isfinite(item->valuedouble) || item->valuedouble < 0 || item->valuedouble > static_cast<double>(maximum) || std::floor(item->valuedouble) != item->valuedouble) return false;
+	result = static_cast<uint64_t>(item->valuedouble); return true;
+}
+// Returns owned manifest on success. Callers only supply a validated filename;
+// the optional suffix is internal to upload completion, never an HTTP path.
+cJSON* validate_content(const std::string& name, bool part, std::string& error) {
+	if (!content_filename(name)) { error = "Invalid content filename"; return nullptr; }
+	const std::string path = std::string(kContentDir) + "/" + name + (part ? ".part" : "");
+	const int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW);
+	if (fd < 0) { error = "Content file is unavailable"; return nullptr; }
+	constexpr uint64_t maxContentBytes = 32 * 1024 * 1024;
+	constexpr uint64_t minQoiBytes = 23;
+	struct stat st {}; uint8_t header[12] {};
+	bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 12 && static_cast<uint64_t>(st.st_size) <= maxContentBytes && content_read_exact(fd, header, sizeof(header)) && memcmp(header, "LSWALL01", 8) == 0;
+	const uint32_t length = static_cast<uint32_t>(header[8]) | (static_cast<uint32_t>(header[9]) << 8) | (static_cast<uint32_t>(header[10]) << 16) | (static_cast<uint32_t>(header[11]) << 24);
+	ok = ok && length > 0 && length <= 4 * 1024 * 1024 && length <= static_cast<uint64_t>(st.st_size) - 12;
+	std::string text;
+	if (ok) { text.resize(length); ok = content_read_exact(fd, &text[0], length) && text.find('\0') == std::string::npos; }
+	close(fd);
+	if (!ok) { error = "Invalid or oversized content bundle"; return nullptr; }
+	cJSON* manifest = cJSON_ParseWithLengthOpts(text.c_str(), text.size() + 1, nullptr, true);
+	auto reject = [&]() -> cJSON* { cJSON_Delete(manifest); error = "Invalid content manifest or asset bounds"; return nullptr; };
+	uint64_t version = 0, n = 0;
+	if (!cJSON_IsObject(manifest) ||
+	    !content_uint(content_field(manifest, "version"), liveshell_content::maxManifestVersion, version) ||
+	    version < liveshell_content::minManifestVersion ||
+	    !content_uint(content_field(manifest, "width"), 320, n) || n != 320 || !content_uint(content_field(manifest, "height"), 180, n) || n != 180) return reject();
+	const cJSON* type = content_field(manifest, "type"), *title = content_field(manifest, "title"), *warnings = content_field(manifest, "warnings"), *assets = content_field(manifest, "assets");
+	if (!cJSON_IsString(type) || !cJSON_IsString(title) || strlen(title->valuestring) > 4096 ||
+	    (strcmp(type->valuestring, "scene") != 0 && strcmp(type->valuestring, "web") != 0) ||
+	    !cJSON_IsObject(content_field(manifest, type->valuestring)) || !cJSON_IsArray(warnings) || cJSON_GetArraySize(warnings) > 4096 ||
+	    !cJSON_IsArray(assets) || cJSON_GetArraySize(assets) > 1024) return reject();
+	const bool qoiEnabled = version >= liveshell_content::qoiRasterManifestVersion && strcmp(type->valuestring, "scene") == 0;
+	for (const cJSON* w = warnings->child; w != nullptr; w = w->next) if (!cJSON_IsString(w) || strlen(w->valuestring) > 16384) return reject();
+	const uint64_t payload = static_cast<uint64_t>(st.st_size) - 12 - length;
+	uint64_t decodedBytes = 0;
+	std::set<std::string> names;
+	std::vector<std::pair<uint64_t, uint64_t>> ranges;
+	for (const cJSON* a = assets->child; a != nullptr; a = a->next) {
+		const cJSON* asset_name = content_field(a, "name"); uint64_t offset = 0, bytes = 0, width = 0, height = 0;
+		if (!cJSON_IsObject(a) || !cJSON_IsString(asset_name) || !asset_name->valuestring[0] || strlen(asset_name->valuestring) > 1024 || !names.insert(asset_name->valuestring).second ||
+		    !content_uint(content_field(a, "offset"), payload, offset) || !content_uint(content_field(a, "length"), 16 * 1024 * 1024, bytes) ||
+		    !content_uint(content_field(a, "width"), 2048, width) || width == 0 || !content_uint(content_field(a, "height"), 2048, height) || height == 0 ||
+		    bytes > payload - offset) return reject();
+		const uint64_t rasterBytes = width * height * 4;
+		const cJSON* encoding = content_field(a, "encoding");
+		if (encoding) {
+			if (!qoiEnabled || !cJSON_IsString(encoding) || strcmp(encoding->valuestring, "qoi") != 0 ||
+			    bytes < minQoiBytes || bytes >= rasterBytes) return reject();
+		} else if (bytes != rasterBytes) return reject();
+		decodedBytes += rasterBytes;
+		if (qoiEnabled && decodedBytes > maxContentBytes) return reject();
+		ranges.emplace_back(offset, offset + bytes);
+	}
+	std::sort(ranges.begin(), ranges.end());
+	for (size_t i = 1; i < ranges.size(); ++i) if (ranges[i].first < ranges[i - 1].second) return reject();
+	return manifest;
+}
+void bump_content_revision() { if (++g_content_revision == 0) ++g_content_revision; }
+
+#ifdef LIVESHELL_GPU_FRAME_BRIDGE
+// Only g_ctl's owner publishes. ID filenames are immutable for both consumers;
+// a failed snapshot leaves the existing CPU import path available (source=0).
+constexpr const char* kGpuSourceDir = "/data/LiveShell/video/.content/.gpu";
+std::unique_ptr<liveshell_scene_source::Store> g_gpu_sources;
+uint64_t g_gpu_source_revision = 0, g_gpu_source_id = 0;
+std::string g_gpu_source_name;
+bool g_gpu_sources_stopping = false;
+void prepare_content_source() {
+	if (g_gpu_sources_stopping) return;
+	if (g_gpu_source_revision == g_content_revision && g_gpu_source_name == g_content) return;
+	g_gpu_source_revision = g_content_revision;
+	g_gpu_source_name = g_content;
+	g_gpu_source_id = 0;
+	if (g_content.empty()) return;
+	if (!g_gpu_sources) {
+		if (mkdir(kGpuSourceDir, 0755) != 0 && errno != EEXIST) {
+			log("selected GPU source: cannot create own transient directory; CPU fallback"); return;
+		}
+		struct stat directory{};
+		if (lstat(kGpuSourceDir, &directory) != 0 || !S_ISDIR(directory.st_mode)) {
+			log("selected GPU source: own transient path is not a directory; CPU fallback"); return;
+		}
+		std::string cleanup_error;
+		if (!liveshell_scene_source::cleanup_cache(kGpuSourceDir, cleanup_error)) {
+			log("selected GPU source cache: %s; CPU fallback", cleanup_error.c_str()); return;
+		}
+		g_gpu_sources = std::make_unique<liveshell_scene_source::Store>(kGpuSourceDir);
+	}
+	std::string error;
+	cJSON* manifest = validate_content(g_content, false, error);
+	if (!manifest) { log("selected GPU source: %s; CPU fallback", error.c_str()); return; }
+	const auto* type = content_field(manifest, "type");
+	const auto kind = strcmp(type->valuestring, "scene") == 0 ?
+		liveshell_scene_source::Descriptor::Scene : liveshell_scene_source::Descriptor::Web;
+	cJSON_Delete(manifest);
+	liveshell_scene_source::Descriptor source;
+	if (!g_gpu_sources->publish(std::string(kContentDir) + "/" + g_content, g_content, kind, source, error)) {
+		log("selected GPU source: %s; CPU fallback", error.c_str()); return;
+	}
+	g_gpu_source_id = source.id;
+	if (g_gpu_sources->cleanup_errno()) log("selected GPU source: old snapshot cleanup pending errno=%d", g_gpu_sources->cleanup_errno());
+}
+#endif
+
 // ---- config ----------------------------------------------------------------------------------
 
 std::string looks_text() {
@@ -444,6 +584,13 @@ void load_config() {
 			g_enabled = line.substr(8) != "0";
 		} else if (line.rfind("video=", 0) == 0) {
 			g_current = line.substr(6);
+		} else if (line.rfind("animation=", 0) == 0) {
+			g_animation = std::max(0, std::min(liveshell_scene::maximum_mode, atoi(line.c_str() + 10)));
+		} else if (line.rfind("content=", 0) == 0) {
+			const std::string name = line.substr(8);
+			if (content_filename(name)) g_content = name;
+		} else if (line.rfind("animationspeed=", 0) == 0) {
+			g_animation_speed = std::max(25, std::min(200, atoi(line.c_str() + 15)));
 		} else if (line.rfind("dim=", 0) == 0) {
 			g_dim = std::max(0, std::min(80, atoi(line.c_str() + 4)));
 		} else if (line.rfind("volume=", 0) == 0) {
@@ -490,6 +637,11 @@ void load_config() {
 		}
 		pos = end + 1;
 	}
+	if (g_animation == 4 || g_animation == 5) {
+		std::string error; cJSON* manifest = validate_content(g_content, false, error);
+		if (manifest == nullptr) g_animation = 0;
+		cJSON_Delete(manifest);
+	}
 	log("config: enabled=%d video=%s dim=%d shuffle=%d gamepause=%d", g_enabled ? 1 : 0, g_current.c_str(), g_dim,
 	    g_shuffle ? 1 : 0, g_game_pause ? 1 : 0);
 	write_text(kDimFile, std::to_string(g_dim) + "\n");
@@ -504,7 +656,7 @@ void load_config() {
 }
 
 void save_config() {
-	write_text(kConfigFile, std::string("enabled=") + (g_enabled ? "1" : "0") + "\nvideo=" + g_current + "\ndim=" + std::to_string(g_dim) + "\nvolume=" + std::to_string(g_volume) + "\nlooks=" + looks_text() +
+	write_text(kConfigFile, std::string("content=") + g_content + "\nanimation=" + std::to_string(g_animation) + "\nanimationspeed=" + std::to_string(g_animation_speed) + "\nenabled=" + (g_enabled ? "1" : "0") + "\nvideo=" + g_current + "\ndim=" + std::to_string(g_dim) + "\nvolume=" + std::to_string(g_volume) + "\nlooks=" + looks_text() +
 	                            "\nshuffle=" + (g_shuffle ? "1" : "0") + "\nmainvideo=1\npergameonly=" + (g_main_video ? "0" : "1") + "\ngamevideos=" + (g_game_videos ? "1" : "0") + "\ngamepause=" + (g_game_pause ? "1" : "0") + "\nmenuhide=" + (g_menu_hide ? "1" : "0") + "\nstoreonly=" + (g_store_only ? "1" : "0") + "\nparallax=" + (g_parallax ? "1" : "0") + "\nautomatch=" + (g_auto_match ? "1" : "0") + "\nresume=" + (g_resume ? "1" : "0") + "\nlaunchfx=" + std::to_string(g_launchfx) + "\nautonext=" + std::to_string(g_autonext) + "\ntint=" + std::to_string(g_tint) + "\noffusers=" + g_off_users + "\ngamehide=" + (g_game_hide ? "1" : "0") + "\n");
 }
 
@@ -517,6 +669,7 @@ constexpr int         kUiPort    = 9051;
 constexpr const char* kUiLogFile = "/data/LiveShell/shellui.log";
 std::mutex            g_ui_lock;
 std::string           g_ui_status, g_ui_focus;
+std::string           g_ui_animation_status;
 bool                  g_ui_status_set = false, g_ui_focus_set = false;
 std::atomic<long>     g_ui_bytes{0}; // everything received: ShellUI is alive when this grows
 
@@ -524,6 +677,7 @@ void ui_forget_status() {
 	std::lock_guard<std::mutex> lock(g_ui_lock);
 	g_ui_status_set = false;
 	g_ui_status.clear();
+	g_ui_animation_status.clear();
 }
 
 void ui_set_focus(const std::string& tid) {
@@ -662,6 +816,9 @@ void* ui_thread(void*) {
 			std::lock_guard<std::mutex> lock(g_ui_lock);
 			g_ended_clip.assign(buf + 1, static_cast<size_t>(n - 1));
 			g_ended = true;
+		} else if (buf[0] == 'R') { // bounded procedural renderer telemetry
+			std::lock_guard<std::mutex> lock(g_ui_lock);
+			g_ui_animation_status.assign(buf + 1, std::min(static_cast<size_t>(n - 1), size_t(223)));
 		} else if (buf[0] == 'S' || buf[0] == 'F') {
 			std::lock_guard<std::mutex> lock(g_ui_lock);
 			(buf[0] == 'S' ? g_ui_status : g_ui_focus).assign(buf + 1, static_cast<size_t>(n - 1));
@@ -730,13 +887,61 @@ bool on_now() {
 }
 
 bool apply_locked(std::string& error) {
+	// The UI's focus/visibility gate pauses new scene frames immediately. A native
+	// helper can remain the running BigApp while Home is visible; that app ID alone
+	// must not disable a scene. Preserve the explicit hide-while-open preference.
+	const bool scene_on = on_now() && !(g_game_hide && g_game_open);
+	const auto publish_scene = [&] {
+#ifdef LIVESHELL_GPU_FRAME_BRIDGE
+		prepare_content_source();
+		std::string value, ignored;
+		const liveshell_content_request::Request content{g_content, g_content_revision, g_gpu_source_id};
+		if (!liveshell_content_request::encode(content, value, ignored) ||
+		    !write_text("/system_tmp/liveshell/content.txt", value)) {
+			error = "Cannot publish scene selection";
+			log("selected GPU source option: %s", ignored.empty() ? "write failed" : ignored.c_str());
+			return false;
+		}
+#else
+		write_text("/system_tmp/liveshell/content.txt", (g_content.empty() ? "-" : g_content) + " " + std::to_string(g_content_revision) + "\n");
+#endif
+		bool active = scene_on;
+#ifdef LIVESHELL_GPU_FRAME_BRIDGE
+		active = active && !g_gpu_sources_stopping;
+#endif
+		const bool animation_written = write_text("/system_tmp/liveshell/animation.txt", std::to_string(g_animation) + " " + (active ? "1" : "0") + " " + std::to_string(g_animation_speed) + "\n");
+#ifdef LIVESHELL_GPU_FRAME_BRIDGE
+		if (!animation_written) { error = "Cannot publish scene controls"; return false; }
+#else
+		(void)animation_written;
+#endif
+		return true;
+	};
+	// Make imported assets visible before the UI thread receives their request.
+	const bool imported = g_animation == 4 || g_animation == 5;
+	if (!imported && !publish_scene()) return false;
 	write_fast_map(); // first: a changed setting reaches the tiles at once (apply_inner can wait ~8 s for a busy home screen)
 	const bool ok = apply_inner(error);
+	if (ok && imported && !publish_scene()) return false;
 	write_fast_map(); // again: apply_inner may have changed what is mounted
 	return ok;
 }
 
 bool apply_inner(std::string& error) {
+	if (g_animation == 4 || g_animation == 5) {
+		write_text(kPathFile, "off\n");
+		if (g_mounted_folder != "/data/LiveShell/video") {
+			if (!wait_shellui_stopped(8000)) { error = "Video is still stopping"; return false; }
+			mount_window_everywhere("/data/LiveShell/video");
+			if (g_mounted_folder != "/data/LiveShell/video") { error = "Content assets are unavailable"; return false; }
+		}
+		return true;
+	}
+	if (g_animation != 0) {
+		// Scene mode replaces all video backgrounds and needs neither a clip nor a decoder.
+		write_text(kPathFile, "off\n");
+		return true;
+	}
 	// The tile's own clip wins; otherwise the main one, unless "Main video" is off (then nothing).
 	const std::string clip = g_store_only ? store_clip()
 	                         : !g_override.empty() ? g_override : (g_main_video ? g_current : std::string());
@@ -1500,6 +1705,9 @@ State get_state() {
 	{
 		std::lock_guard<std::mutex> lock(g_ctl);
 		st.enabled = g_enabled;
+		st.animation = g_animation;
+		st.content = g_content;
+		st.animation_speed = g_animation_speed;
 		st.current = g_current;
 		st.dim     = g_dim;
 		st.volume  = g_volume;
@@ -1528,6 +1736,10 @@ State get_state() {
 		st.game       = g_game_running ? g_game_title : std::string();
 	}
 	st.status = shellui_status();
+	{
+		std::lock_guard<std::mutex> lock(g_ui_lock);
+		st.animation_status = g_ui_animation_status;
+	}
 	st.videos = list_videos();
 	return st;
 }
@@ -1545,6 +1757,7 @@ bool select_video(const std::string& path, std::string& error) {
 	std::lock_guard<std::mutex> lock(g_ctl);
 	const bool was_4k = clip_is_big(g_current);
 	g_current  = path;
+	g_animation = 0; // selecting a video returns to video mode
 	g_enabled  = true;
 	g_cycle_at = time(nullptr);
 	save_user_wall(path); // this user's own wallpaper
@@ -1555,6 +1768,78 @@ bool select_video(const std::string& path, std::string& error) {
 
 int net_epoch() {
 	return g_net_epoch.load();
+}
+
+bool content_name_valid(const std::string& name) { return content_filename(name); }
+
+std::string content_library_json() {
+	std::lock_guard<std::mutex> lock(g_ctl);
+	cJSON* result = cJSON_CreateObject(); cJSON* items = cJSON_AddArrayToObject(result, "items");
+	DIR* dir = opendir(kContentDir);
+	if (dir != nullptr && items != nullptr) {
+		std::vector<std::string> names;
+		while (dirent* e = readdir(dir)) if (content_filename(e->d_name)) names.emplace_back(e->d_name);
+		closedir(dir); std::sort(names.begin(), names.end());
+		for (const std::string& name : names) {
+			std::string error; cJSON* manifest = validate_content(name, false, error);
+			if (manifest == nullptr) continue;
+			cJSON* item = cJSON_CreateObject();
+			cJSON_AddStringToObject(item, "name", name.c_str());
+			cJSON_AddItemToObject(item, "title", cJSON_Duplicate(content_field(manifest, "title"), true));
+			cJSON_AddItemToObject(item, "type", cJSON_Duplicate(content_field(manifest, "type"), true));
+			cJSON_AddItemToObject(item, "warnings", cJSON_Duplicate(content_field(manifest, "warnings"), true));
+			cJSON_AddItemToArray(items, item); cJSON_Delete(manifest);
+		}
+	} else if (dir != nullptr) closedir(dir);
+	char* json = result != nullptr ? cJSON_PrintUnformatted(result) : nullptr;
+	const std::string text = json != nullptr ? json : "{\"items\":[]}";
+	cJSON_free(json); cJSON_Delete(result); return text;
+}
+
+bool finish_content_upload(const std::string& name, std::string& error) {
+	std::lock_guard<std::mutex> lock(g_ctl);
+	cJSON* manifest = validate_content(name, true, error);
+	if (manifest == nullptr) return false;
+	cJSON_Delete(manifest);
+	const std::string path = std::string(kContentDir) + "/" + name;
+	if (rename((path + ".part").c_str(), path.c_str()) != 0) { error = "Cannot install content bundle"; return false; }
+	if (g_content == name) { bump_content_revision(); return apply_locked(error); }
+	return true;
+}
+
+bool select_content(const std::string& name, std::string& error) {
+	std::lock_guard<std::mutex> lock(g_ctl);
+	cJSON* manifest = validate_content(name, false, error);
+	if (manifest == nullptr) return false;
+	cJSON_Delete(manifest);
+	const std::string previous = g_content; const int mode = g_animation; const bool enabled = g_enabled;
+	g_content = name; g_animation = 4; g_enabled = true;
+#ifdef LIVESHELL_GPU_FRAME_BRIDGE
+	if (mode == 5) g_animation = 5; // retain the user's renderer preference on selection
+#endif
+	bump_content_revision(); // an explicit re-selection also retries a paused/failed runtime
+	if (!apply_locked(error)) {
+		g_content = previous; g_animation = mode; g_enabled = enabled;
+		std::string ignored; apply_locked(ignored); return false;
+	}
+	save_config(); return true;
+}
+
+bool set_animation(int mode, int speed, std::string& error) {
+	if (mode < 0 || mode > liveshell_scene::maximum_mode || speed < 25 || speed > 200) {
+		error = "Invalid scene mode or speed";
+		return false;
+	}
+	std::lock_guard<std::mutex> lock(g_ctl);
+	if (mode == 4 || mode == 5) {
+		cJSON* manifest = validate_content(g_content, false, error);
+		if (manifest == nullptr) return false;
+		cJSON_Delete(manifest);
+	}
+	g_animation = mode;
+	g_animation_speed = speed;
+	save_config();
+	return apply_locked(error);
 }
 
 void set_dim(int percent) {
@@ -2478,6 +2763,9 @@ bool delete_video(const std::string& path, std::string& error) {
 
 bool reset_settings(std::string& error) {
 	std::lock_guard<std::mutex> lock(g_ctl);
+	g_animation = 0;
+	g_content.clear();
+	g_animation_speed = 100;
 	g_enabled    = true;
 	g_dim        = 25;
 	g_volume     = 100;
@@ -3247,7 +3535,7 @@ void* cycle_thread(void*) {
 			for (const Playlist& p : g_playlists) {
 				on = p.on ? &p : on;
 			}
-			if (on == nullptr || !on_now() || !g_injected || g_game_running || g_game_open || g_store_only || !g_main_video) {
+			if (g_animation != 0 || on == nullptr || !on_now() || !g_injected || g_game_running || g_game_open || g_store_only || !g_main_video) {
 				if (on == nullptr || g_cycle_at == 0) {
 					g_cycle_at = time(nullptr);
 				}
@@ -3316,7 +3604,7 @@ void* autonext_thread(void*) {
 				on = p.on ? &p : on;
 			}
 			mode = on != nullptr ? (on->every == 0 ? (on->shuffle ? 2 : 1) : 0) : g_autonext;
-			if (mode == 0 || !on_now() || !g_injected || g_game_running || g_game_open || g_store_only || !g_main_video ||
+			if (g_animation != 0 || mode == 0 || !on_now() || !g_injected || g_game_running || g_game_open || g_store_only || !g_main_video ||
 			    !g_override.empty() || g_current.empty() ||
 			    ended.substr(ended.rfind('/') + 1) != g_current.substr(g_current.rfind('/') + 1)) { // by name: 4K plays from a stream address
 				continue; // off, or not the main wallpaper that ended (a game's own video, PS Store only ...)
@@ -3463,6 +3751,7 @@ using namespace liveshell;
 int main() {
 	mkdir("/data/LiveShell", 0777);
 	mkdir("/data/LiveShell/video", 0777);
+	mkdir(kContentDir, 0777);
 	mkdir("/system_tmp/liveshell", 0777);
 	// The files ShellUI cannot do without get their slot first (/system_tmp: ~33 files for everyone).
 	for (const char* f : {kPathFile, kOptsFile, "/system_tmp/liveshell/fast.txt", "/system_tmp/liveshell/games.txt"}) {
@@ -3527,7 +3816,7 @@ int main() {
 		std::string error;
 		apply_locked(error); // not injected yet: just mounts + writes the path file
 	}
-	if (videos.empty()) {
+	if (videos.empty() && g_animation == 0) {
 		notify_plain("No video found. Put an .mp4 in /data/LiveShell/video or in a liveshell folder on a USB drive.");
 	}
 
@@ -3685,6 +3974,28 @@ int main() {
 	}
 
 	copy_shellui_log();
+#ifdef LIVESHELL_GPU_FRAME_BRIDGE
+	{
+		std::lock_guard<std::mutex> lock(g_ctl);
+		g_gpu_sources_stopping = true;
+		g_gpu_source_id = g_gpu_source_revision = 0;
+		g_gpu_source_name.clear();
+		// Pause demand before invalidating the shared immutable source. Saved
+		// preferences remain intact; these are transient UI option values only.
+		const bool paused_source = write_text("/system_tmp/liveshell/animation.txt", std::to_string(g_animation) + " 0 " + std::to_string(g_animation_speed) + "\n");
+		std::string source_option, source_option_error;
+		const bool withdrawn_source = liveshell_content_request::encode({g_content, g_content_revision, 0}, source_option, source_option_error) &&
+			write_text("/system_tmp/liveshell/content.txt", source_option);
+		if (!paused_source || !withdrawn_source) log("selected GPU source shutdown: transient withdrawal writes pause=%d source=%d", paused_source, withdrawn_source);
+		// The second aggregate write contains both controls. Retain immutable
+		// files if it failed, so an old advertised ID never points at our deletion.
+		if (g_gpu_sources && withdrawn_source) {
+			std::string source_error;
+			if (!g_gpu_sources->clear(source_error)) log("selected GPU source shutdown: %s", source_error.c_str());
+			else if (g_gpu_sources->cleanup_errno()) log("selected GPU source shutdown: cleanup errno=%d", g_gpu_sources->cleanup_errno());
+		}
+	}
+#endif
 	// With OnionHEN running, restarting ShellUI would take OnionHEN's toolbox down too. Soft stop
 	// instead: video off, looks off, folder unmounted; the idle module stays parked in ShellUI and
 	// the next start reuses it (the marker stays, so no second injection).

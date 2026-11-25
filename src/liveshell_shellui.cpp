@@ -33,6 +33,22 @@
 #include <arpa/inet.h>
 #include <time.h>
 #include <unistd.h>
+#include "liveshell_scene.hpp"
+#include "liveshell_scene_options.hpp"
+#include "liveshell_content.hpp"
+#include "liveshell_audio_pcm.hpp"
+#ifdef LIVESHELL_GPU_FRAME_BRIDGE
+#include "liveshell_prepared_worker.hpp"
+#include "liveshell_prepared_scene.hpp"
+#include "liveshell_content_request.hpp"
+#endif
+#ifdef LIVESHELL_GPU_PACING_TRACE
+#include "liveshell_pacing_trace.hpp"
+#endif
+#ifdef LIVESHELL_GL_DIAGNOSTIC
+#include <EGL/egl.h>
+#include <GLES2/gl2.h>
+#endif
 
 #include <ps5/kernel.h>
 
@@ -263,6 +279,8 @@ void*  (*mono_object_unbox)(Obj obj);
 Obj    (*mono_object_to_string)(Obj obj, Obj* exc);
 char*  (*mono_string_to_utf8)(Obj str);
 uint32_t (*mono_gchandle_new)(Obj obj, int pinned);
+void (*mono_gchandle_free)(uint32_t handle) = nullptr;
+void* (*mono_array_addr_with_size)(Obj array, int size, uintptr_t index) = nullptr;
 int64_t (*mono_gc_get_heap_size)()                          = nullptr; // optional: memory notes (kept players)
 int64_t (*mono_gc_get_used_size)()                          = nullptr; // optional: memory notes - what is really alive
 int (*sceKernelAvailableFlexibleMemorySize)(size_t* size) = nullptr; // optional: memory notes (kept players)
@@ -296,10 +314,8 @@ void        (*mono_field_static_get_value)(Obj vtable, Obj field, void* value);
 Obj         (*mono_signature_get_params)(Obj sig, void** iter);
 void        (*mono_method_get_param_names)(Obj method, const char** names);
 Obj         (*mono_class_get)(Obj image, uint32_t token);
-#ifdef LIVESHELL_RESEARCH_RETRO
 Obj         (*mono_array_new)(Obj domain, Obj eclass, uintptr_t n);
 Obj         (*mono_get_byte_class)();
-#endif
 #ifdef LIVESHELL_RESEARCH_DUMP
 void        (*mono_assembly_foreach)(void (*func)(void* assembly, void* data), void* data);
 const char* (*mono_image_get_name)(Obj image);
@@ -392,6 +408,8 @@ bool resolve_mono() {
 		RESOLVE(mono_object_to_string);
 		RESOLVE(mono_string_to_utf8);
 		RESOLVE(mono_gchandle_new);
+		resolve(lib, mono_gchandle_free, "mono_gchandle_free");
+		resolve(lib, mono_array_addr_with_size, "mono_array_addr_with_size");
 		resolve(lib, mono_gc_get_heap_size, "mono_gc_get_heap_size"); // optional
 		resolve(lib, mono_gc_get_used_size, "mono_gc_get_used_size"); // optional
 		RESOLVE(mono_method_desc_new);
@@ -424,10 +442,8 @@ bool resolve_mono() {
 		resolve(lib, mono_method_get_param_names, "mono_method_get_param_names");
 		resolve(lib, mono_class_get, "mono_class_get");
 		resolve(lib, mono_class_get_name, "mono_class_get_name");
-#ifdef LIVESHELL_RESEARCH_RETRO
 		resolve(lib, mono_array_new, "mono_array_new");
 		resolve(lib, mono_get_byte_class, "mono_get_byte_class");
-#endif
 #ifdef LIVESHELL_RESEARCH_DUMP
 		resolve(lib, mono_assembly_foreach, "mono_assembly_foreach");
 		resolve(lib, mono_image_get_name, "mono_image_get_name");
@@ -1361,6 +1377,31 @@ float             g_black_now   = 0.0f;    // game launch: our dim panel going t
 bool              g_lfx_glowing = false;   // the launch effect's light bloom owns the panel colour
 
 bool video_active();
+// One atomic snapshot: mode (low nibble), enabled (bit 4), speed percent (high bytes).
+std::atomic<int> g_scene_request{100 << 8};
+pthread_mutex_t g_content_lock=PTHREAD_MUTEX_INITIALIZER;
+char g_content_value[128] {};
+std::atomic<uint32_t> g_content_generation{0};
+bool scene_selected() { return (g_scene_request.load(std::memory_order_acquire) & 15) != 0; }
+bool scene_active();
+bool wallpaper_active() { return video_active() || scene_active(); }
+
+void read_scene_request() {
+	if(OptFile*f=opt_open("/system_tmp/liveshell/content.txt")){
+		char value[128];snprintf(value,sizeof(value),"%s",f->v);value[strcspn(value,"\r\n")]=0;
+		pthread_mutex_lock(&g_content_lock);
+		if(strcmp(value,g_content_value)!=0){snprintf(g_content_value,sizeof(g_content_value),"%s",value);g_content_generation.fetch_add(1,std::memory_order_release);}
+		pthread_mutex_unlock(&g_content_lock);opt_close(f);
+	}
+	if (OptFile* f = opt_open("/system_tmp/liveshell/animation.txt")) {
+		int mode = 0, on = 0, speed = 100;
+		if (opt_scanf(f, "%d %d %d", &mode, &on, &speed) == 3 && mode >= 0 && mode <= liveshell_scene::maximum_mode &&
+		    (on == 0 || on == 1) && speed >= 25 && speed <= 200) {
+			g_scene_request.store(mode | (on ? 16 : 0) | (speed << 8), std::memory_order_release);
+		}
+		opt_close(f);
+	}
+}
 
 void log_properties(Obj klass, const char* label) {
 	if (mono_class_get_properties == nullptr || mono_property_get_name == nullptr) {
@@ -1922,8 +1963,8 @@ void refresh_dim() {
 	if (g_black_now > 0.0f || g_lfx_glowing) {
 		return; // the game-launch fade (or the launch effect's light) owns the panel colour
 	}
-	int want = video_active() ? g_dim_req.load() : 0;
-	if (video_active() && g_tint_req.load() != 0 && want < 22) {
+	int want = wallpaper_active() ? g_dim_req.load() : 0;
+	if (wallpaper_active() && g_tint_req.load() != 0 && want < 22) {
 		want = 22; // a colour needs a layer that draws, even with Dim off
 	}
 	if (want < 0 || want == g_dim_shown) {
@@ -2037,7 +2078,7 @@ void build_look(Look look) {
 
 void refresh_looks() {
 	if (g_dim_panel == nullptr) {
-		if (g_dim_tried || !video_active()) {
+		if (g_dim_tried || !wallpaper_active()) {
 			return;
 		}
 		create_dim_panel();
@@ -2046,7 +2087,7 @@ void refresh_looks() {
 		}
 	}
 	for (int l = 0; l < kLooks; ++l) {
-		const int want = video_active() ? g_look_req[l].load() : 0;
+		const int want = wallpaper_active() ? g_look_req[l].load() : 0;
 		if (want < 0 || want == g_look_shown[l]) {
 			continue;
 		}
@@ -2399,7 +2440,7 @@ void focus_tick() {
 	{
 		const bool was      = g_pergame_hide;
 		const bool was_load = g_pergame_load;
-		const bool other    = pg_on && tile_clip[0] != 0 && strcmp(tile_clip, g_video_path) != 0;
+		const bool other    = !scene_selected() && pg_on && tile_clip[0] != 0 && strcmp(tile_clip, g_video_path) != 0;
 		// No video here: black first (~0.4 s: Sony's art behind us is still the previous tile's, its crossfade
 		// lags), then our layers fade out from black into this tile's art.
 		static bool pg_want_hide  = false;
@@ -2418,9 +2459,10 @@ void focus_tick() {
 			                       : "has no video - hidden");
 		}
 	}
-	g_tile_hide        = (g_store_only.load() && strcmp(g_fast_tid, "NPXS40047") != 0) || g_pergame_hide;
-	const bool hide    = game || (g_menus_req.load() == 1 && g_is_settings && view != nullptr) ||
-	                  (g_tile_hide && view != nullptr);
+	g_tile_hide        = (g_store_only.load() && strcmp(g_fast_tid, "NPXS40047") != 0) || (!scene_selected() && g_pergame_hide);
+	const bool content = view != nullptr || scene_selected();
+	const bool hide    = game || (g_menus_req.load() == 1 && g_is_settings && content) ||
+	                  (g_tile_hide && content);
 	if (hide != g_hidden) {
 		g_hidden       = hide;
 		g_hide_changed = g_tick;
@@ -2458,7 +2500,7 @@ void focus_tick() {
 		g_was_game_back = true; // the clip that comes back settles in (launch transition)
 		// "Hide while a game is open" holds the video back: no video is coming, so no black hold either -
 		// the game's art shows at once (user: it stayed black until moving around).
-		if (view == nullptr && !game_open_hold() && !uhd_blocked(g_video_path)) {
+		if (view == nullptr && !scene_selected() && !game_open_hold() && !uhd_blocked(g_video_path)) {
 			g_hold_black     = true;
 			g_hold_start     = g_tick;
 			g_hold_view_tick = -1;
@@ -4578,6 +4620,7 @@ void stop_video() {
 }
 
 int start_video() {
+	if (scene_selected()) return 0; // scene mode owns the background; no decoder is started
 	// 4K clip: the UHD stream; with a game open nothing (hidden, the game's art shows) until it closes.
 	char name[256] = {}, copy[512] = {};
 	g_play_uhd = g_on_fallback = g_start_nothing = false;
@@ -4829,6 +4872,14 @@ void handle_requests() {
 	start_video();
 }
 
+#include "liveshell_realtime.hpp"
+
+bool scene_active() {
+	return g_scene_box != nullptr && !g_scene_failed &&
+	       ((scene_selected() && (g_scene_request.load(std::memory_order_acquire) & 16) != 0 &&
+	         ((g_scene_request.load()&15)!=4 || g_content_valid)) || g_scene_opacity > 0.001f);
+}
+
 using UpdateFn = void (*)(Obj self);
 UpdateFn g_update_orig = nullptr;
 
@@ -4840,8 +4891,10 @@ void Update_Hook(Obj self) {
 	if (g_installed) {
 		handle_requests();
 		focus_sound_tick();
-		fast_tick();
-		park_tick();
+		if (!scene_selected()) {
+			fast_tick();
+			park_tick();
+		}
 		sysbgm_tick();
 		stall_tick();
 		sound_tick();
@@ -4849,6 +4902,7 @@ void Update_Hook(Obj self) {
 		refresh_looks();
 		if (true) { // every frame: the menu fade needs it (just a static field read)
 			focus_tick();
+			realtime_tick();
 			parallax_tick();
 			avatar_tick();
 #ifdef LIVESHELL_RESEARCH_RETRO
@@ -5696,6 +5750,7 @@ void avatar_tick() {
 
 void* wallpaper_thread(void*) {
 	sleep(3); // was 5: a quicker first picture
+	read_scene_request();
 	char seen[512];
 	read_request_line(seen, sizeof(seen));
 	// PS Store only, read BEFORE the first clip starts: the loop below only reads it every 0.3 s, so
@@ -5728,6 +5783,10 @@ void* wallpaper_thread(void*) {
 	char now[512];
 	for (;;) {
 		usleep(300 * 1000);
+#ifdef LIVESHELL_GPU_PACING_TRACE
+		g_gpu_pacing_trace.export_step([](const char* line) { wp_log("%s", line); }, 16);
+#endif
+		read_scene_request();
 		if (OptFile* f = opt_open(kDimFile)) {
 			int dim = -1;
 			if (opt_scanf(f, "%d", &dim) == 1 && dim >= 0 && dim <= 90 && dim != g_dim_req.load()) {

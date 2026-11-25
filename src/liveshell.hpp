@@ -27,6 +27,10 @@ struct Game {
 };
 
 struct State {
+	int                animation = 0; // 0 video, 1 Aurora, 2 Waves, 3 Starfield, 4 imported content
+	std::string        content; // selected library filename, never an arbitrary path
+	int                animation_speed = 100; // 25..200 percent
+	std::string        animation_status; // renderer telemetry from the existing UI channel
 	bool               enabled = true;
 	int                dim     = 25; // % black over the video (home screen readability)
 	int                volume  = 100; // % sound of clips that have it
@@ -59,6 +63,11 @@ State              get_state();
 // the old clip (a few seconds at most). Returns false with a reason on failure.
 bool select_video(const std::string& path, std::string& error);
 bool set_enabled(bool on, std::string& error);
+bool set_animation(int mode, int speed, std::string& error);
+bool content_name_valid(const std::string& name);
+std::string content_library_json();
+bool finish_content_upload(const std::string& name, std::string& error); // validates .part then atomically installs
+bool select_content(const std::string& name, std::string& error);
 void set_launchfx(int mode);
 void set_autonext(int mode);                            // Auto-next: 0 off, 1 in order, 2 shuffle
 void set_tint(int t);
