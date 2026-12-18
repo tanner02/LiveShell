@@ -1114,6 +1114,7 @@ struct Engine::Impl {
 	bool allow_gpu_metadata=false, web_gl=false;
 	double web_startup_shader_ms=0;
 	double web_first_draw_ms=max_webgl_first_draw_ms;
+	double canvas_first_draw_ms=max_webgl_first_draw_ms;
 	unsigned web_active_frames=0;
 	size_t path_points=0;
 	std::shared_ptr<liveshell_canvas::ClipBudget> clip_budget;
@@ -1166,7 +1167,16 @@ struct Engine::Impl {
 		delete handle;
 	}
 	bool budget(){return !runtime_budget.expired();}
-	bool sync(Canvas& canvas){return !web_canvas||web_canvas->sync(canvas);}
+	struct CanvasWarmup {
+		Impl& engine;
+		bool active;
+		explicit CanvasWarmup(Impl& owner):engine(owner),active(owner.web_canvas&&!owner.web_paused&&
+			owner.web_active_frames>0&&owner.web_active_frames<=webgl_warmup_frames&&owner.canvas_first_draw_ms>0){
+			if(active)engine.runtime_budget.expired();
+		}
+		~CanvasWarmup(){if(active)engine.runtime_budget.expired(&engine.canvas_first_draw_ms);}
+	};
+	bool sync(Canvas& canvas){CanvasWarmup warmup(*this);return !web_canvas||web_canvas->sync(canvas);}
 	void forget(const Canvas& canvas)noexcept{if(web_canvas)web_canvas->forget(canvas);}
 	bool cpuWrite(Canvas& canvas){if(!sync(canvas))return false;forget(canvas);return true;}
 	bool fill(Canvas&,const Backend::Rect&,const Paint&,bool clear=false);
@@ -1285,8 +1295,11 @@ struct Engine::Impl {
 bool Engine::Impl::fill(Canvas& canvas,const Backend::Rect& rect,const Paint& paint,bool clear){
 	if(web_canvas){
 		const auto& clip=canvas.state.clip;
-		const auto result=!clip||(clip->rectangle&&web_canvas->supportsRectangularClips())?
-			web_canvas->fill(canvas,rect,paint,clear):Backend::Result::UseCpu;
+		Backend::Result result=Backend::Result::UseCpu;
+		if(!clip||(clip->rectangle&&web_canvas->supportsRectangularClips())){
+			CanvasWarmup warmup(*this);
+			result=web_canvas->fill(canvas,rect,paint,clear);
+		}
 		if(result==Backend::Result::Drawn)return true;
 		if(result==Backend::Result::Failed||!cpuWrite(canvas))return false;
 	}
@@ -1298,8 +1311,11 @@ bool Engine::Impl::fill(Canvas& canvas,const Backend::Rect& rect,const Paint& pa
 bool Engine::Impl::image(Canvas& dst,Canvas& src,const Backend::ImageDraw& rect,bool smoothing){
 	if(web_canvas){
 		const auto& clip=dst.state.clip;
-		const auto result=!clip||(clip->rectangle&&web_canvas->supportsRectangularClips())?
-			web_canvas->draw(dst,src,rect,smoothing):Backend::Result::UseCpu;
+		Backend::Result result=Backend::Result::UseCpu;
+		if(!clip||(clip->rectangle&&web_canvas->supportsRectangularClips())){
+			CanvasWarmup warmup(*this);
+			result=web_canvas->draw(dst,src,rect,smoothing);
+		}
 		if(result==Backend::Result::Drawn)return true;
 		if(result==Backend::Result::Failed||!sync(src)||!cpuWrite(dst))return false;
 	}
@@ -1780,9 +1796,13 @@ bool Engine::Impl::exception(std::string&error,const char*where){runtime_budget.
 bool Engine::Impl::webException(std::string& error,const char* where){
 	const double elapsed=runtime_budget.elapsed_ms(),limit=runtime_budget.limit_ms();
 	const bool thread_cpu=runtime_budget.uses_thread_cpu();
+	const bool clock_failed=limit>0&&!std::isfinite(elapsed);
 	web_budget_exceeded=std::isfinite(elapsed)&&limit>0&&elapsed>=limit;
 	exception(error,where);
-	if(web_budget_exceeded){
+	if(clock_failed){
+		error.insert(0,thread_cpu?"[budget_clock=thread_cpu sample_failed] ":"[budget_clock=wall sample_failed] ");
+		if(error.size()>400)error.resize(400);
+	}else if(web_budget_exceeded){
 		char timing[128];
 		snprintf(timing,sizeof(timing),"[budget_clock=%s elapsed_ms=%.3f limit_ms=%.3f] ",
 			thread_cpu?"thread_cpu":"wall",elapsed,limit);
@@ -3579,7 +3599,7 @@ bool Engine::Impl::render(uint8_t*rgba,double seconds,std::string&error){
 		spatialWork=spatialFrameWork;
 		Backend::CommandBatch commands(web_canvas);
 		if(!web_paused){
-			if(web_gl&&web_active_frames<=webgl_warmup_frames)++web_active_frames;
+			if(web_canvas&&web_active_frames<=webgl_warmup_frames)++web_active_frames;
 			if(web_pending_pointer){
 				const auto [x,y]=*web_pending_pointer;
 				web_pending_pointer.reset();

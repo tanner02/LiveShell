@@ -181,8 +181,8 @@ static void budgets() {
     assert(stream.float_count() == (131072*3 + 124*6)*4);
     assert(stream.storage_capacity_bytes() == stream.float_count()*sizeof(float));
     assert(stream.storage_capacity_bytes() <= VertexStream::MaxBytes);
-    assert(VertexStream::MaxVertices == 420864 && VertexStream::MaxFloats == 1683456);
-    assert(VertexStream::MaxBytes == 6733824);
+    assert(VertexStream::MaxVertices == 445440 && VertexStream::MaxFloats == 1781760);
+    assert(VertexStream::MaxBytes == 7127040);
     const auto pointer = stream.data();
     assert(stream.prepare(f, error) && stream.data() == pointer);
     f.layers[4].puppet = 4; f.geometry[4].vertices.resize(1); reject(f);
@@ -194,7 +194,7 @@ static void budgets() {
     assert(stream.prepare(f,error) && stream.count(0) == 0); // Degenerate filtered at inclusive XYUV bounds.
     constexpr auto ordinaryLimit = liveshell_layers::maxOrdinaryLayers;
     constexpr auto preparedLimit = liveshell_layers::maxPreparedLayers;
-    static_assert(ordinaryLimit == 512 && preparedLimit == 4608);
+    static_assert(ordinaryLimit == 512 && preparedLimit == 8704);
     f = frame(preparedLimit,false);
     for (std::size_t i = ordinaryLimit; i < f.layers.size(); ++i) f.layers[i].particleSprite = true;
     const auto last = preparedLimit - 1;
